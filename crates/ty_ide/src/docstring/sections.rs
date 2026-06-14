@@ -14,10 +14,6 @@ pub(in crate::docstring) struct SectionCandidate {
 }
 
 impl SectionCandidate {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by follow-up structured docstring parsers")
-    )]
     pub(in crate::docstring) fn new(range: Range<usize>, block: SectionBlock) -> Self {
         Self { range, block }
     }
@@ -46,10 +42,6 @@ pub(in crate::docstring) struct SectionBlock {
 
 impl SectionBlock {
     /// Creates a section block from the items parsed out of one source section.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by follow-up structured docstring parsers")
-    )]
     pub(in crate::docstring) fn new(items: Vec<SectionItem>) -> Self {
         Self { items }
     }
@@ -90,10 +82,6 @@ pub(in crate::docstring) struct SectionItem {
 
 impl SectionItem {
     /// Creates a section item from parser-prepared name, type, and description parts.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by follow-up structured docstring parsers")
-    )]
     pub(in crate::docstring) fn new(
         kind: SectionKind,
         display_name: Option<&str>,

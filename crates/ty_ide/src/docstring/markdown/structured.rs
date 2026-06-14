@@ -1,12 +1,15 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+mod rst;
+
+use super::super::formats::Formats;
 use super::super::sections::{SectionBlock, SectionCandidate, render_boundary_after_description};
 
 /// Accepts a PEP 257-trimmed docstring body and renders Markdown for sections
 /// recognized in supported formats.
-pub(super) fn render(body: &str) -> Cow<'_, str> {
-    Docstring::parse(body).render_markdown_source()
+pub(super) fn render<'a>(body: &'a str, formats: &Formats) -> Cow<'a, str> {
+    Docstring::parse(body, formats).render_markdown_source()
 }
 
 /// A display-oriented parse of a PEP 257-trimmed docstring body.
@@ -17,8 +20,8 @@ struct Docstring<'a> {
 
 impl<'a> Docstring<'a> {
     /// Parses `source` into blocks for Markdown rendering.
-    fn parse(source: &'a str) -> Self {
-        let blocks = parse_blocks(source, Vec::new());
+    fn parse(source: &'a str, formats: &Formats) -> Self {
+        let blocks = parse_blocks(source, formats);
         Self { source, blocks }
     }
 
@@ -75,7 +78,8 @@ impl Block<'_> {
     }
 }
 
-fn parse_blocks(raw: &str, mut sections: Vec<SectionCandidate>) -> Vec<Block<'_>> {
+fn parse_blocks<'a>(raw: &'a str, formats: &Formats) -> Vec<Block<'a>> {
+    let mut sections = rst::section_candidates(formats.rst());
     sections.sort_by_key(SectionCandidate::start);
     let mut blocks = Vec::new();
     let mut rendered_through = 0;
@@ -118,13 +122,15 @@ fn push_raw_block<'a>(blocks: &mut Vec<Block<'a>>, raw: &'a str, range: Range<us
 mod tests {
     use insta::assert_snapshot;
 
-    use super::{Block, Docstring, parse_blocks};
-    use crate::docstring::sections::{SectionBlock, SectionCandidate, SectionItem, SectionKind};
+    use super::{Block, Docstring};
+    use crate::docstring::formats::Formats;
+    use crate::docstring::sections::{SectionBlock, SectionItem, SectionKind};
 
     #[test]
     fn raw_docstring_renders_borrowed() {
         let docstring = "Summary.\n\nDetails.";
-        let parsed = Docstring::parse(docstring);
+        let formats = Formats::parse(docstring);
+        let parsed = Docstring::parse(docstring, &formats);
 
         assert_eq!(parsed.render_markdown_source(), docstring);
 
@@ -138,22 +144,17 @@ mod tests {
 
     #[test]
     fn section_blocks_separate_following_raw_after_markdown_lists() {
-        let raw = ":param value:\n    - First option.\nAfter.";
-        let section_end = ":param value:\n    - First option.".len();
         let parsed = Docstring {
-            source: raw,
-            blocks: parse_blocks(
-                raw,
-                vec![SectionCandidate::new(
-                    0..section_end,
-                    SectionBlock::new(vec![SectionItem::new(
-                        SectionKind::Parameters,
-                        Some("value"),
-                        None,
-                        "- First option.",
-                    )]),
-                )],
-            ),
+            source: ":param value:\n    - First option.\nAfter.",
+            blocks: vec![
+                Block::Section(SectionBlock::new(vec![SectionItem::new(
+                    SectionKind::Parameters,
+                    Some("value"),
+                    None,
+                    "- First option.",
+                )])),
+                Block::Raw("After."),
+            ],
         };
 
         assert_snapshot!(parsed.render_markdown_source(), @"
