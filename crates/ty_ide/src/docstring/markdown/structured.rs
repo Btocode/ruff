@@ -1,6 +1,10 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+mod rst;
+
+use super::super::formats::Formats;
+
 /// The canonical Markdown section that a parsed docstring item should render under.
 ///
 /// Parser modules use this to preserve source-section meaning while sharing the
@@ -295,8 +299,8 @@ fn render_code_span_into(output: &mut String, text: &str) {
 ///
 /// Callers pass the already-normalized docstring body and receive borrowed text
 /// when no structured rewrite is needed.
-pub(super) fn render(raw: &str) -> Cow<'_, str> {
-    Docstring::parse(raw).render_markdown_source()
+pub(super) fn render<'a>(raw: &'a str, formats: &Formats) -> Cow<'a, str> {
+    Docstring::parse(raw, formats).render_markdown_source()
 }
 
 /// A tolerant, display-oriented parse of a normalized docstring.
@@ -310,8 +314,8 @@ pub(super) struct Docstring<'a> {
 
 impl<'a> Docstring<'a> {
     /// Parses `raw` into raw and structured blocks for Markdown rendering.
-    pub(super) fn parse(raw: &'a str) -> Self {
-        let blocks = parse_blocks(raw, Vec::new());
+    pub(super) fn parse(raw: &'a str, formats: &Formats) -> Self {
+        let blocks = parse_blocks(raw, formats);
         Self { raw, blocks }
     }
 
@@ -375,10 +379,6 @@ pub(super) struct SectionBlock {
 
 impl SectionBlock {
     /// Creates a section block from the items parsed out of one source section.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by follow-up structured docstring parsers")
-    )]
     pub(super) fn new(items: Vec<SectionItem>) -> Self {
         Self { items }
     }
@@ -434,10 +434,6 @@ pub(super) struct SectionItem {
 
 impl SectionItem {
     /// Creates a section item from parser-normalized name, type, and description parts.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by follow-up structured docstring parsers")
-    )]
     pub(super) fn new(
         kind: DocstringSectionKind,
         display_name: Option<&str>,
@@ -508,7 +504,8 @@ impl SectionItem {
     }
 }
 
-fn parse_blocks(raw: &str, mut sections: Vec<SectionCandidate>) -> Vec<Block<'_>> {
+fn parse_blocks<'a>(raw: &'a str, formats: &Formats) -> Vec<Block<'a>> {
+    let mut sections = rst::section_candidates(formats.rst());
     sections.sort_by_key(|section| section.range.start);
     let mut blocks = Vec::new();
     let mut rendered_through = 0;
@@ -562,6 +559,7 @@ mod tests {
     use insta::{Settings, assert_snapshot};
 
     use super::{Block, Docstring, DocstringSectionKind, SectionBlock, SectionItem};
+    use crate::docstring::formats::Formats;
 
     #[test]
     fn sections_render_in_canonical_order() {
@@ -749,7 +747,8 @@ mod tests {
     #[test]
     fn raw_docstring_renders_borrowed() {
         let docstring = "Summary.\n\nDetails.";
-        let parsed = Docstring::parse(docstring);
+        let formats = Formats::parse(docstring);
+        let parsed = Docstring::parse(docstring, &formats);
 
         assert_eq!(parsed.render_markdown_source(), docstring);
 
