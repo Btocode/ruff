@@ -241,6 +241,7 @@
 
 use std::collections::hash_map::Entry;
 use std::ops::Index;
+use std::sync::LazyLock;
 
 use ruff_index::{FrozenIndexVec, Idx, IndexSlice, IndexVec, newtype_index};
 use ruff_text_size::TextRange;
@@ -550,6 +551,27 @@ enum InternedEnclosingSnapshotId {
     Bindings(InternedBindingsId),
 }
 
+#[derive(Debug, PartialEq, Eq, salsa::Update, get_size2::GetSize)]
+struct ControlFlowData<'db> {
+    predicates: Predicates<'db>,
+    reachability_constraints: ReachabilityConstraints,
+    narrowing_constraints: NarrowingConstraints,
+}
+
+#[derive(Debug, PartialEq, Eq, salsa::Update, get_size2::GetSize)]
+struct SparseUseDefData {
+    bindings_by_use: FrozenIndexVec<ScopedUseId, InternedBindingsId>,
+    multi_bindings_by_use: MultiBindingsByUse,
+    member_states: FrozenIndexVec<ScopedMemberId, RetainedPlaceStates<InternedPlaceStateId>>,
+    enclosing_snapshots: FrozenIndexVec<ScopedEnclosingSnapshotId, InternedEnclosingSnapshotId>,
+}
+
+static EMPTY_CONTROL_FLOW: LazyLock<ControlFlowData<'static>> = LazyLock::new(|| ControlFlowData {
+    predicates: IndexVec::new().into(),
+    reachability_constraints: ReachabilityConstraintsBuilder::default().build(),
+    narrowing_constraints: NarrowingConstraintsBuilder::default().build(),
+});
+
 /// Applicable definitions and constraints for every use of a name.
 #[derive(Debug, PartialEq, Eq, salsa::Update, get_size2::GetSize)]
 pub struct UseDefMap<'db> {
@@ -562,28 +584,13 @@ pub struct UseDefMap<'db> {
     /// This uses the same index as `all_definitions`.
     used_bindings: FrozenIndexVec<ScopedDefinitionId, bool>,
 
-    /// Array of predicates in this scope.
-    predicates: Predicates<'db>,
-
-    /// Array of reachability constraints in this scope.
-    reachability_constraints: ReachabilityConstraints,
-
-    /// Array of narrowing constraints in this scope.
-    narrowing_constraints: NarrowingConstraints,
+    /// Control-flow data, absent from scopes whose constraints are all terminal.
+    control_flow: Option<Box<ControlFlowData<'db>>>,
 
     /// Interned [`Bindings`] values.
     interned_bindings: RetainedBindings,
     /// Interned [`Declarations`] values.
     interned_declarations: RetainedDeclarations,
-
-    /// [`Bindings`] reaching a [`ScopedUseId`].
-    bindings_by_use: FrozenIndexVec<ScopedUseId, InternedBindingsId>,
-
-    /// [`Bindings`] for each member reaching a [`ScopedUseId`].
-    ///
-    /// This is only used for kwargs expressions, whose corresponding `bindings_by_use` entry
-    /// is empty.
-    multi_bindings_by_use: MultiBindingsByUse,
 
     /// Tracks the reachability constraint for statements and certain sub-expressions
     /// (e.g. ternary branches, boolean operator operands), keyed by their text range.
@@ -611,12 +618,8 @@ pub struct UseDefMap<'db> {
     /// Retained [`PlaceState`] values for each symbol.
     symbol_states: FrozenIndexVec<ScopedSymbolId, RetainedPlaceStates<InternedPlaceStateId>>,
 
-    /// Retained [`PlaceState`] values for each member.
-    member_states: FrozenIndexVec<ScopedMemberId, RetainedPlaceStates<InternedPlaceStateId>>,
-
-    /// Snapshot of bindings in this scope that can be used to resolve a reference in a nested
-    /// scope.
-    enclosing_snapshots: FrozenIndexVec<ScopedEnclosingSnapshotId, InternedEnclosingSnapshotId>,
+    /// Use, member, and enclosing-scope data, absent from scopes that do not use it.
+    sparse: Option<Box<SparseUseDefData>>,
 
     /// Whether or not the end of the scope is reachable.
     ///
@@ -672,16 +675,28 @@ pub enum ApplicableConstraints<'map, 'db> {
 }
 
 impl<'db> UseDefMap<'db> {
+    fn control_flow(&self) -> &ControlFlowData<'db> {
+        self.control_flow
+            .as_deref()
+            .map_or(&EMPTY_CONTROL_FLOW, |control_flow| control_flow)
+    }
+
+    fn sparse(&self) -> &SparseUseDefData {
+        self.sparse
+            .as_deref()
+            .expect("sparse use-def data should exist for a retained use, member, or snapshot")
+    }
+
     pub fn reachability_constraints(&self) -> &ReachabilityConstraints {
-        &self.reachability_constraints
+        &self.control_flow().reachability_constraints
     }
 
     pub fn narrowing_constraints(&self) -> &NarrowingConstraints {
-        &self.narrowing_constraints
+        &self.control_flow().narrowing_constraints
     }
 
     pub fn predicates(&self) -> &Predicates<'db> {
-        &self.predicates
+        &self.control_flow().predicates
     }
 
     pub fn range_reachability(
@@ -705,7 +720,7 @@ impl<'db> UseDefMap<'db> {
     }
 
     pub fn bindings_at_use(&self, use_id: ScopedUseId) -> BindingWithConstraintsIterator<'_, 'db> {
-        let bindings_id = self.bindings_by_use[use_id];
+        let bindings_id = self.sparse().bindings_by_use[use_id];
         self.bindings_iterator(
             &self.interned_bindings[bindings_id],
             BoundnessAnalysis::BasedOnUnboundVisibility,
@@ -716,8 +731,9 @@ impl<'db> UseDefMap<'db> {
         &self,
         use_id: ScopedUseId,
     ) -> impl Iterator<Item = BindingWithConstraintsIterator<'_, 'db>> {
-        self.multi_bindings_by_use
-            .get(use_id)
+        self.sparse
+            .as_deref()
+            .and_then(|sparse| sparse.multi_bindings_by_use.get(use_id))
             .map(|member_bindings| {
                 member_bindings.iter().map(|bindings| {
                     self.bindings_iterator(
@@ -741,8 +757,7 @@ impl<'db> UseDefMap<'db> {
             ConstraintKey::NarrowingConstraint(constraint) => {
                 ApplicableConstraints::UnboundBinding(NarrowingEvaluator {
                     constraint,
-                    predicates: &self.predicates,
-                    narrowing_constraints: &self.narrowing_constraints,
+                    control_flow: self.control_flow(),
                 })
             }
             ConstraintKey::NestedScope(nested_scope) => {
@@ -771,8 +786,7 @@ impl<'db> UseDefMap<'db> {
     ) -> NarrowingEvaluator<'_, 'db> {
         NarrowingEvaluator {
             constraint,
-            predicates: &self.predicates,
-            narrowing_constraints: &self.narrowing_constraints,
+            control_flow: self.control_flow(),
         }
     }
 
@@ -809,7 +823,7 @@ impl<'db> UseDefMap<'db> {
         &self,
         member: ScopedMemberId,
     ) -> BindingWithConstraintsIterator<'_, 'db> {
-        let place_state_id = self.member_states[member].end_of_scope;
+        let place_state_id = self.sparse().member_states[member].end_of_scope;
         self.bindings_iterator(
             &self.interned_bindings[place_state_id.bindings_id()],
             BoundnessAnalysis::BasedOnUnboundVisibility,
@@ -839,7 +853,7 @@ impl<'db> UseDefMap<'db> {
         &self,
         member: ScopedMemberId,
     ) -> BindingWithConstraintsIterator<'_, 'db> {
-        let place_state_id = self.member_states[member].reachable;
+        let place_state_id = self.sparse().member_states[member].reachable;
         let bindings = &self.interned_bindings[place_state_id.bindings_id()];
         self.bindings_iterator(bindings, BoundnessAnalysis::AssumeBound)
     }
@@ -856,7 +870,11 @@ impl<'db> UseDefMap<'db> {
             BoundnessAnalysis::AssumeBound
         };
 
-        match self.enclosing_snapshots.get(snapshot_id) {
+        let Some(sparse) = self.sparse.as_deref() else {
+            return EnclosingSnapshotResult::NotFound;
+        };
+
+        match sparse.enclosing_snapshots.get(snapshot_id) {
             Some(InternedEnclosingSnapshotId::Constraint(constraint)) => {
                 EnclosingSnapshotResult::FoundConstraint(*constraint)
             }
@@ -919,7 +937,7 @@ impl<'db> UseDefMap<'db> {
         &'map self,
         member: ScopedMemberId,
     ) -> DeclarationsIterator<'map, 'db> {
-        let place_state_id = self.member_states[member].end_of_scope;
+        let place_state_id = self.sparse().member_states[member].end_of_scope;
         let declarations = &self.interned_declarations[place_state_id.declarations_id()];
         self.declarations_iterator(declarations, BoundnessAnalysis::BasedOnUnboundVisibility)
     }
@@ -937,7 +955,7 @@ impl<'db> UseDefMap<'db> {
         &self,
         member: ScopedMemberId,
     ) -> DeclarationsIterator<'_, 'db> {
-        let place_state_id = self.member_states[member].reachable;
+        let place_state_id = self.sparse().member_states[member].reachable;
         let declarations = &self.interned_declarations[place_state_id.declarations_id()];
         self.declarations_iterator(declarations, BoundnessAnalysis::AssumeBound)
     }
@@ -997,9 +1015,7 @@ impl<'db> UseDefMap<'db> {
     ) -> BindingWithConstraintsIterator<'map, 'db> {
         BindingWithConstraintsIterator {
             all_definitions: &self.all_definitions,
-            predicates: &self.predicates,
-            narrowing_constraints: &self.narrowing_constraints,
-            reachability_constraints: &self.reachability_constraints,
+            control_flow: self.control_flow(),
             boundness_analysis,
             inner: bindings.iter(),
         }
@@ -1012,8 +1028,7 @@ impl<'db> UseDefMap<'db> {
     ) -> DeclarationsIterator<'map, 'db> {
         DeclarationsIterator {
             all_definitions: &self.all_definitions,
-            predicates: &self.predicates,
-            reachability_constraints: &self.reachability_constraints,
+            control_flow: self.control_flow(),
             boundness_analysis,
             inner: declarations.iter(),
         }
@@ -1053,20 +1068,18 @@ type EnclosingSnapshots = IndexVec<ScopedEnclosingSnapshotId, EnclosingSnapshot>
 #[derive(Clone, Debug)]
 pub struct BindingWithConstraintsIterator<'map, 'db> {
     all_definitions: &'map IndexSlice<ScopedDefinitionId, DefinitionState<'db>>,
-    predicates: &'map Predicates<'db>,
-    narrowing_constraints: &'map NarrowingConstraints,
-    reachability_constraints: &'map ReachabilityConstraints,
+    control_flow: &'map ControlFlowData<'db>,
     boundness_analysis: BoundnessAnalysis,
     inner: LiveBindingsIterator<'map>,
 }
 
 impl<'map, 'db> BindingWithConstraintsIterator<'map, 'db> {
     pub const fn predicates(&self) -> &'map Predicates<'db> {
-        self.predicates
+        &self.control_flow.predicates
     }
 
     pub const fn reachability_constraints(&self) -> &'map ReachabilityConstraints {
-        self.reachability_constraints
+        &self.control_flow.reachability_constraints
     }
 
     pub const fn boundness_analysis(&self) -> BoundnessAnalysis {
@@ -1078,9 +1091,6 @@ impl<'map, 'db> Iterator for BindingWithConstraintsIterator<'map, 'db> {
     type Item = BindingWithConstraints<'map, 'db>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let predicates = self.predicates;
-        let narrowing_constraints = self.narrowing_constraints;
-
         self.inner
             .next()
             .map(|live_binding| BindingWithConstraints {
@@ -1088,8 +1098,7 @@ impl<'map, 'db> Iterator for BindingWithConstraintsIterator<'map, 'db> {
                 binding_order: live_binding.binding(),
                 narrowing_constraint: NarrowingEvaluator {
                     constraint: live_binding.narrowing_constraint(),
-                    predicates,
-                    narrowing_constraints,
+                    control_flow: self.control_flow,
                 },
                 reachability_constraint: live_binding.reachability_constraint(),
             })
@@ -1108,8 +1117,7 @@ pub struct BindingWithConstraints<'map, 'db> {
 
 pub struct NarrowingEvaluator<'map, 'db> {
     constraint: ScopedNarrowingConstraint,
-    predicates: &'map Predicates<'db>,
-    narrowing_constraints: &'map NarrowingConstraints,
+    control_flow: &'map ControlFlowData<'db>,
 }
 
 impl<'map, 'db> NarrowingEvaluator<'map, 'db> {
@@ -1118,30 +1126,29 @@ impl<'map, 'db> NarrowingEvaluator<'map, 'db> {
     }
 
     pub fn predicates(&self) -> &'map Predicates<'db> {
-        self.predicates
+        &self.control_flow.predicates
     }
 
     pub fn narrowing_constraints(&self) -> &'map NarrowingConstraints {
-        self.narrowing_constraints
+        &self.control_flow.narrowing_constraints
     }
 }
 
 #[derive(Clone)]
 pub struct DeclarationsIterator<'map, 'db> {
     all_definitions: &'map IndexSlice<ScopedDefinitionId, DefinitionState<'db>>,
-    predicates: &'map Predicates<'db>,
-    reachability_constraints: &'map ReachabilityConstraints,
+    control_flow: &'map ControlFlowData<'db>,
     boundness_analysis: BoundnessAnalysis,
     inner: LiveDeclarationsIterator<'map>,
 }
 
 impl<'map, 'db> DeclarationsIterator<'map, 'db> {
     pub const fn predicates(&self) -> &'map Predicates<'db> {
-        self.predicates
+        &self.control_flow.predicates
     }
 
     pub const fn reachability_constraints(&self) -> &'map ReachabilityConstraints {
-        self.reachability_constraints
+        &self.control_flow.reachability_constraints
     }
 
     pub const fn boundness_analysis(&self) -> BoundnessAnalysis {
@@ -2112,22 +2119,40 @@ impl<'db> UseDefMapBuilder<'db> {
         let member_states =
             Self::zip_place_states(end_of_scope_members, reachable_definitions_by_member);
         let multi_bindings_by_use = MultiBindingsByUse::from_map(self.multi_bindings_by_use);
+        let sparse = (!bindings_by_use.is_empty()
+            || !member_states.is_empty()
+            || !enclosing_snapshots.is_empty())
+        .then(|| {
+            Box::new(SparseUseDefData {
+                bindings_by_use: bindings_by_use.into(),
+                multi_bindings_by_use,
+                member_states,
+                enclosing_snapshots: enclosing_snapshots.into(),
+            })
+        });
+        let predicates = self.predicates.build();
+        let reachability_constraints = self.reachability_constraints.build();
+        let narrowing_constraints = self.narrowing_constraints.build();
+        let control_flow = (!reachability_constraints.used_interiors().is_empty()
+            || !narrowing_constraints.is_empty())
+        .then(|| {
+            Box::new(ControlFlowData {
+                predicates,
+                reachability_constraints,
+                narrowing_constraints,
+            })
+        });
 
         UseDefMap {
             all_definitions: self.all_definitions.into(),
             used_bindings: self.used_bindings.into(),
-            predicates: self.predicates.build(),
-            reachability_constraints: self.reachability_constraints.build(),
-            narrowing_constraints: self.narrowing_constraints.build(),
+            control_flow,
             interned_bindings,
             interned_declarations,
-            bindings_by_use: bindings_by_use.into(),
-            multi_bindings_by_use,
             range_reachability: self.range_reachability.into_boxed_slice(),
             symbol_states,
-            member_states,
             definitions_by_definition,
-            enclosing_snapshots: enclosing_snapshots.into(),
+            sparse,
             end_of_scope_reachability: self.reachability,
         }
     }
