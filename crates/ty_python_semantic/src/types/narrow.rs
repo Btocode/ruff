@@ -16,10 +16,10 @@ use crate::types::{
     IntersectionBuilder, IntersectionType, KnownClass, KnownInstanceType, LiteralValueTypeKind,
     Parameter, Parameters, Signature, SpecialFormType, SubclassOfInner, SubclassOfType, Truthiness,
     Type, TypeContext, TypeVarBoundOrConstraints, UnionBuilder, callable_pattern_type,
-    class_pattern_positional_sources,
-    definite_match_pattern_type_for_subject, exact_sequence_pattern_type, infer_expression_types,
-    mapping_pattern_type, sequence_pattern_type_builder, singleton_pattern_type,
-    starred_sequence_pattern_type, typed_dict_matches_class_pattern,
+    class_pattern_positional_sources, definite_match_pattern_type_for_subject,
+    exact_sequence_pattern_type, infer_expression_types, mapping_pattern_type,
+    sequence_pattern_type_builder, singleton_pattern_type, starred_sequence_pattern_type,
+    typed_dict_matches_class_pattern,
 };
 use ty_python_core::expression::Expression;
 use ty_python_core::frozen::FrozenMap;
@@ -391,6 +391,12 @@ struct PatternBindingTypes<'db> {
 struct PatternBindingType<'db> {
     ty: Type<'db>,
     aliases_subject: bool,
+}
+
+#[derive(Clone, Copy)]
+enum OriginalTypePreservation {
+    EquivalentTypes,
+    TypeVariablesOnly,
 }
 
 impl<'db> PatternBindingTypes<'db> {
@@ -1456,42 +1462,18 @@ impl<'db> PatternSuccessAnalyzer<'db> {
             .unwrap_or(subject_ty)
     }
 
-    fn contains_unsupported_binding_pattern(pattern: &PatternPredicateKind<'_>) -> bool {
-        match pattern {
-            PatternPredicateKind::Class(..) | PatternPredicateKind::Mapping(_) => true,
-            PatternPredicateKind::Sequence(kind) => kind
-                .patterns
-                .iter()
-                .any(Self::contains_unsupported_binding_pattern),
-            PatternPredicateKind::Or(patterns) => patterns
-                .iter()
-                .any(Self::contains_unsupported_binding_pattern),
-            PatternPredicateKind::As(Some(pattern), _) => {
-                Self::contains_unsupported_binding_pattern(pattern)
-            }
-            _ => false,
-        }
-    }
-
     fn analyze_successful_or_pattern(
         &self,
         patterns: &[PatternPredicateKind<'db>],
         subject_ty: Type<'db>,
     ) -> PatternSuccessResult<'db> {
-        let mut result = self.analyze_pattern_subject_arms(subject_ty, |analyzer, subject_ty| {
-            Some(analyzer.analyze_successful_or_pattern_arm(patterns, subject_ty))
-        });
-        if patterns
-            .iter()
-            .any(Self::contains_unsupported_binding_pattern)
-        {
-            // Class and mapping child patterns are not retained yet, so a reachable alternative can
-            // bind a name that is absent from its analysis result. Discard every contribution rather
-            // than infer a type from only the supported alternatives. The class and mapping binding
-            // analysis removes this conservative fallback in the next PR.
-            result.bindings.clear();
-        }
-        result
+        self.analyze_pattern_subject_arms(
+            subject_ty,
+            OriginalTypePreservation::TypeVariablesOnly,
+            |analyzer, _, arm_ty| {
+                Some(analyzer.analyze_successful_or_pattern_arm(patterns, arm_ty))
+            },
+        )
     }
 
     fn analyze_successful_or_pattern_arm(
@@ -1681,7 +1663,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
         };
         self.analyze_pattern_subject_arms(
             subject_ty,
-            true,
+            OriginalTypePreservation::EquivalentTypes,
             |analyzer, _, subject_ty| {
                 let narrowed_subject_ty = analyzer.filter_class_pattern_subject_type(
                     context.class,
@@ -1818,7 +1800,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
             .collect();
         self.analyze_pattern_subject_arms(
             subject_ty,
-            true,
+            OriginalTypePreservation::EquivalentTypes,
             |analyzer, _, subject_ty| {
                 let narrowed_subject_ty =
                     analyzer.intersect_types(subject_ty, mapping_pattern_type(analyzer.db));
@@ -1898,45 +1880,50 @@ impl<'db> PatternSuccessAnalyzer<'db> {
     ) -> PatternSuccessResult<'db> {
         let target_len = Self::sequence_pattern_target_len(kind);
         let sequence_ty = necessary_sequence_pattern_type(self.db, kind);
-        self.analyze_pattern_subject_arms(subject_ty, false, |analyzer, _, subject_ty| {
-            let (narrowed_subject_ty, element_types) =
-                analyzer.sequence_pattern_arm(subject_ty, target_len, sequence_ty)?;
-            let mut bindings = BTreeMap::new();
-            let mut matched_element_types = Vec::with_capacity(kind.patterns.len());
-            let mut stable_element_types = Vec::with_capacity(kind.patterns.len());
-            for (pattern, element_ty) in kind.patterns.iter().zip(element_types) {
-                let mut child = analyzer.analyze_successful_pattern(pattern, element_ty);
-                if child.matched_subject_ty.is_never() {
-                    return None;
+        self.analyze_pattern_subject_arms(
+            subject_ty,
+            OriginalTypePreservation::TypeVariablesOnly,
+            |analyzer, _, subject_ty| {
+                let (narrowed_subject_ty, element_types) =
+                    analyzer.sequence_pattern_arm(subject_ty, target_len, sequence_ty)?;
+                let mut bindings = BTreeMap::new();
+                let mut matched_element_types = Vec::with_capacity(kind.patterns.len());
+                let mut stable_element_types = Vec::with_capacity(kind.patterns.len());
+                for (pattern, element_ty) in kind.patterns.iter().zip(element_types) {
+                    let mut child = analyzer.analyze_successful_pattern(pattern, element_ty);
+                    if child.matched_subject_ty.is_never() {
+                        return None;
+                    }
+                    matched_element_types.push(child.matched_subject_ty);
+                    stable_element_types.push(child.stable_subject_ty);
+                    Self::demote_subject_bindings(&mut child.bindings);
+                    Self::merge_bindings(&mut bindings, child.bindings);
                 }
-                matched_element_types.push(child.matched_subject_ty);
-                stable_element_types.push(child.stable_subject_ty);
-                Self::demote_subject_bindings(&mut child.bindings);
-                Self::merge_bindings(&mut bindings, child.bindings);
-            }
-            let matched_subject_ty = analyzer.successful_sequence_subject_type(
-                kind,
-                subject_ty,
-                narrowed_subject_ty,
-                &matched_element_types,
-            );
-            let stable_subject_ty = if subject_ty.exact_tuple_instance_spec(analyzer.db).is_some() {
-                analyzer.intersect_types(
+                let matched_subject_ty = analyzer.successful_sequence_subject_type(
+                    kind,
                     subject_ty,
-                    analyzer.successful_sequence_pattern_type(kind, &stable_element_types),
-                )
-            } else {
-                analyzer.intersect_types(
-                    subject_ty,
-                    sequence_pattern_type_builder(analyzer.db).build(),
-                )
-            };
-            Some(PatternSuccessResult {
-                matched_subject_ty,
-                stable_subject_ty,
-                bindings,
-            })
-        })
+                    narrowed_subject_ty,
+                    &matched_element_types,
+                );
+                let stable_subject_ty =
+                    if subject_ty.exact_tuple_instance_spec(analyzer.db).is_some() {
+                        analyzer.intersect_types(
+                            subject_ty,
+                            analyzer.successful_sequence_pattern_type(kind, &stable_element_types),
+                        )
+                    } else {
+                        analyzer.intersect_types(
+                            subject_ty,
+                            sequence_pattern_type_builder(analyzer.db).build(),
+                        )
+                    };
+                Some(PatternSuccessResult {
+                    matched_subject_ty,
+                    stable_subject_ty,
+                    bindings,
+                })
+            },
+        )
     }
 
     /// Return the type established while a sequence pattern is being evaluated.
@@ -2009,12 +1996,8 @@ impl<'db> PatternSuccessAnalyzer<'db> {
     fn analyze_pattern_subject_arms(
         &self,
         subject_ty: Type<'db>,
-        preserve_equivalent_type: bool,
-        analyze_arm: impl Fn(
-            &Self,
-            Type<'db>,
-            Type<'db>,
-        ) -> Option<PatternSuccessResult<'db>>,
+        preservation: OriginalTypePreservation,
+        analyze_arm: impl Fn(&Self, Type<'db>, Type<'db>) -> Option<PatternSuccessResult<'db>>,
     ) -> PatternSuccessResult<'db> {
         let subject_arms = self.match_pattern_subject_arms(subject_ty);
         let grouped_arms = subject_arms
@@ -2030,9 +2013,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
             let mut arm_bindings = BTreeMap::new();
 
             for (_, filtering_subject_ty) in arms {
-                if let Some(arm) =
-                    analyze_arm(self, original_subject_ty, filtering_subject_ty)
-                {
+                if let Some(arm) = analyze_arm(self, original_subject_ty, filtering_subject_ty) {
                     matched_types.add_in_place(arm.matched_subject_ty);
                     stable_types.add_in_place(arm.stable_subject_ty);
                     Self::merge_bindings(&mut arm_bindings, arm.bindings);
@@ -2045,7 +2026,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
                     binding.restore_subject(self.matched_subject_type_for_original(
                         original_subject_ty,
                         subject_ty,
-                        preserve_equivalent_type,
+                        preservation,
                     ));
                 }
             }
@@ -2054,12 +2035,12 @@ impl<'db> PatternSuccessAnalyzer<'db> {
             matched_subject_types.add_in_place(self.matched_subject_type_for_original(
                 original_subject_ty,
                 matched_types.build(),
-                preserve_equivalent_type,
+                preservation,
             ));
             stable_subject_types.add_in_place(self.matched_subject_type_for_original(
                 original_subject_ty,
                 stable_types.build(),
-                preserve_equivalent_type,
+                preservation,
             ));
         }
 
@@ -2074,11 +2055,12 @@ impl<'db> PatternSuccessAnalyzer<'db> {
         &self,
         original_subject_ty: Type<'db>,
         matched_types: Type<'db>,
-        preserve_equivalent_type: bool,
+        preservation: OriginalTypePreservation,
     ) -> Type<'db> {
         let filtering_types = self.pattern_filtering_type(original_subject_ty);
         if matched_types.is_equivalent_to(self.db, filtering_types)
-            && (preserve_equivalent_type || original_subject_ty.has_typevar(self.db))
+            && (matches!(preservation, OriginalTypePreservation::EquivalentTypes)
+                || original_subject_ty.has_typevar(self.db))
         {
             original_subject_ty
         } else if original_subject_ty.has_typevar(self.db) {
