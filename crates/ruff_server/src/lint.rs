@@ -1,6 +1,7 @@
 //! Access to the Ruff linting API for the LSP
 
 use std::fmt::Write;
+use std::path::Path;
 
 use ruff_python_ast::SourceType;
 use rustc_hash::FxHashMap;
@@ -25,7 +26,7 @@ use ruff_linter::{
     source_kind::SourceKind,
     suppression::Suppressions,
 };
-use ruff_notebook::{Notebook, NotebookIndex};
+use ruff_notebook::Notebook;
 use ruff_python_codegen::Stylist;
 use ruff_python_index::Indexer;
 use ruff_python_parser::ParseOptions;
@@ -80,9 +81,7 @@ pub(crate) fn check(
     };
     let source_kind = query.make_python_source_kind(source_type);
     let document_uri = query.make_key().into_uri();
-    let notebook = query
-        .as_notebook()
-        .zip(source_kind.as_ipy_notebook().map(Notebook::index));
+    let notebook = query.as_notebook();
 
     // If the document is excluded, return an empty list of diagnostics.
     if is_document_excluded_for_linting(
@@ -168,6 +167,7 @@ pub(crate) fn check(
         source_kind: &source_kind,
         index: locator.to_index(),
         encoding,
+        document_path: document_path.as_ref(),
         document_uri: &document_uri,
         notebook,
         supports_related_information,
@@ -252,8 +252,9 @@ struct LspDiagnosticContext<'a> {
     source_kind: &'a SourceKind,
     index: &'a LineIndex,
     encoding: PositionEncoding,
+    document_path: &'a Path,
     document_uri: &'a lsp_types::Uri,
-    notebook: Option<(&'a NotebookDocument, &'a NotebookIndex)>,
+    notebook: Option<&'a NotebookDocument>,
     supports_related_information: bool,
 }
 
@@ -438,9 +439,13 @@ fn sub_diagnostic_to_related_information(
 
 fn span_to_location(span: &Span, context: &LspDiagnosticContext) -> Option<lsp_types::Location> {
     let source_file = span.as_ruff_file()?;
+    if Path::new(source_file.name()) != context.document_path {
+        return None;
+    }
     let range = span.range()?;
 
-    if let Some((notebook, notebook_index)) = context.notebook {
+    if let Some(notebook) = context.notebook {
+        let notebook_index = context.source_kind.as_ipy_notebook().map(Notebook::index)?;
         let NotebookRange { cell, range } = range.to_notebook_range(
             source_file.source_text(),
             source_file.index(),
@@ -527,6 +532,13 @@ mod tests {
         diagnostic.annotate(Annotation::primary(span(0)).message("Primary annotation"));
         diagnostic.annotate(Annotation::secondary(span(1)).message("Secondary annotation"));
         diagnostic.annotate(Annotation::primary(span(2)).message("Additional primary annotation"));
+        diagnostic.annotate(
+            Annotation::secondary(
+                Span::from(SourceFileBuilder::new("other.py", "x").finish())
+                    .with_range(TextRange::new(TextSize::new(0), TextSize::new(1))),
+            )
+            .message("Foreign annotation"),
+        );
 
         let mut sub_diagnostic =
             SubDiagnostic::new(SubDiagnosticSeverity::Info, "Synthetic subdiagnostic");
@@ -550,6 +562,7 @@ mod tests {
             source_kind: &source_kind,
             index: &index,
             encoding: PositionEncoding::UTF8,
+            document_path: Path::new("test.py"),
             document_uri: &uri,
             notebook: None,
             supports_related_information: true,

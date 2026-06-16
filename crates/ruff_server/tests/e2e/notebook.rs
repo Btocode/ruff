@@ -32,7 +32,7 @@ fn related_information() -> Result<()> {
             "pyproject.toml",
             r#"
 [tool.ruff.lint]
-select = ["B033"]
+select = ["F811"]
 "#,
         )?
         .enable_diagnostic_related_information(true)
@@ -56,7 +56,7 @@ select = ["B033"]
     let cell_text_documents = cell_uris
         .iter()
         .cloned()
-        .zip(["value = 1\n", "{1, 1}\n"])
+        .zip(["import os\n", "import os\n"])
         .map(|(uri, source)| {
             TextDocumentItem::new(uri, lsp_types::LanguageKind::Python, 0, source.to_string())
         })
@@ -97,21 +97,24 @@ select = ["B033"]
         panic!("diagnostic to have one related information entry");
     };
 
-    assert_eq!(related_information.location.uri, cell_uris[1]);
+    assert_eq!(related_information.location.uri, cell_uris[0]);
     assert_eq!(
         related_information.location.range,
         Range {
             start: Position {
                 line: 0,
-                character: 1,
+                character: 7,
             },
             end: Position {
                 line: 0,
-                character: 2,
+                character: 9,
             },
         }
     );
-    assert_eq!(related_information.message, "Previous occurrence here");
+    assert_eq!(
+        related_information.message,
+        "previous definition of `os` here"
+    );
 
     Ok(())
 }
