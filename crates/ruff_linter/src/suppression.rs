@@ -501,7 +501,7 @@ impl Suppressions {
                     remove_codes,
                     highlight_only_code,
                 );
-                diagnostic.secondary_annotation("", second_range);
+                diagnostic.secondary_annotation_without_message(second_range);
                 diagnostic.set_fix(Fix::safe_edits(edit, [second_range_edit]));
             } else {
                 diagnostic.set_fix(Fix::safe_edit(edit));

@@ -532,6 +532,7 @@ mod tests {
         diagnostic.annotate(Annotation::primary(span(0)).message("Primary annotation"));
         diagnostic.annotate(Annotation::secondary(span(1)).message("Secondary annotation"));
         diagnostic.annotate(Annotation::primary(span(2)).message("Additional primary annotation"));
+        diagnostic.annotate(Annotation::secondary(span(3)));
         diagnostic.annotate(
             Annotation::secondary(
                 Span::from(SourceFileBuilder::new("other.py", "x").finish())
