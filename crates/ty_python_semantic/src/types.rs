@@ -126,6 +126,7 @@ mod display;
 mod enums;
 mod function;
 mod generics;
+mod hashability;
 pub mod ide_support;
 mod infer;
 mod instance;
